@@ -5,7 +5,7 @@ React + Vite frontend for the Flask/Supabase API in `../backend`.
 ## Start locally
 
 1. Start the Flask API using the root README instructions.
-2. Apply `../backend/supabase_atomic_registrations.sql` in Supabase SQL Editor. It installs the lock-protected registration RPCs and the unique `(event_id, user_id)` index.
+2. Apply `../backend/supabase_atomic_registrations.sql` in Supabase SQL Editor. It installs the lock-protected registration RPCs, the unique `(event_id, user_id)` index, and the event CRUD grants/RLS policies required by the publishable-key API.
 3. Copy `.env.example` to `.env` and set `VITE_API_URL` to the API origin if it is not `http://localhost:5000`.
 4. Run `npm install` and `npm run dev` in this folder.
 

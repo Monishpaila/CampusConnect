@@ -4,6 +4,26 @@
 create unique index if not exists registrations_event_user_unique
   on public.registrations (event_id, user_id);
 
+-- The Flask API uses the Supabase publishable key and intentionally has no
+-- authentication layer. Permit the app's public event CRUD operations. These
+-- policies are required when RLS is enabled; the grants are required either way.
+grant insert, update, delete on table public.events to anon, authenticated;
+drop policy if exists campusconnect_events_insert on public.events;
+drop policy if exists campusconnect_events_update on public.events;
+drop policy if exists campusconnect_events_delete on public.events;
+create policy campusconnect_events_insert on public.events
+  for insert to anon, authenticated with check (true);
+create policy campusconnect_events_update on public.events
+  for update to anon, authenticated using (true) with check (true);
+create policy campusconnect_events_delete on public.events
+  for delete to anon, authenticated using (true);
+
+-- Event deletion also removes its registrations in the Flask API.
+grant delete on table public.registrations to anon, authenticated;
+drop policy if exists campusconnect_registrations_delete on public.registrations;
+create policy campusconnect_registrations_delete on public.registrations
+  for delete to anon, authenticated using (true);
+
 -- Drop first so this script can correct parameter names/order on an existing
 -- function. PostgREST resolves RPCs using their named arguments.
 drop function if exists public.register_for_event(uuid, uuid);

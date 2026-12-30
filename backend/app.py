@@ -49,6 +49,12 @@ def db_error(exc):
     lowered = message.lower()
     if "duplicate" in lowered or "unique" in lowered:
         return error("User is already registered for this event", 409)
+    if getattr(exc, "code", "") == "42501":
+        return error(
+            "Supabase denied this write. Run backend/supabase_atomic_registrations.sql "
+            "to install the event and registration permissions required by this no-auth app.",
+            503,
+        )
     return error(message, 500)
 
 
