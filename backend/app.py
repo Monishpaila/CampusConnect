@@ -1,8 +1,4 @@
-"""Public event and registration API backed by Supabase.
-
-Authentication and authorization are intentionally not implemented. A caller
-must provide ``user_id`` when an endpoint needs to know which user is acting.
-"""
+"""CampusConnect event and registration API backed by Supabase."""
 
 import os
 from uuid import UUID
@@ -13,211 +9,213 @@ from postgrest import APIError
 from supabase import Client, create_client
 
 load_dotenv(os.path.join(os.path.dirname(__file__), ".env"))
-
 app = Flask(__name__)
-
 SUPABASE_URL = os.environ.get("SUPABASE_URL")
 SUPABASE_KEY = os.environ.get("SUPABASE_PUBLISHABLE_KEY")
-
 if not SUPABASE_URL or not SUPABASE_KEY:
     raise RuntimeError("SUPABASE_URL and SUPABASE_PUBLISHABLE_KEY must be set")
-
 supabase: Client = create_client(SUPABASE_URL, SUPABASE_KEY)
 
 
 @app.after_request
 def add_cors_headers(response):
-    """Allow browser clients hosted at any origin to call this API."""
     response.headers["Access-Control-Allow-Origin"] = "*"
-    response.headers["Access-Control-Allow-Methods"] = "GET, POST, OPTIONS"
+    response.headers["Access-Control-Allow-Methods"] = "GET, POST, PATCH, DELETE, OPTIONS"
     response.headers["Access-Control-Allow-Headers"] = "Content-Type, X-User-Id"
     return response
 
 
-def error_response(message: str, status_code: int):
-    return jsonify({"error": message}), status_code
+@app.route("/<path:path>", methods=["OPTIONS"])
+@app.route("/", methods=["OPTIONS"])
+def options(path=""):
+    return "", 204
 
 
-def valid_uuid(value, field_name: str):
-    """Return a normalized UUID string or a 400 response tuple."""
-    if not value:
-        return None, error_response(f"{field_name} is required", 400)
+def error(message, status=400):
+    return jsonify({"error": message}), status
+
+
+def valid_uuid(value, field):
     try:
+        if not value:
+            raise ValueError()
         return str(UUID(str(value))), None
-    except (ValueError, AttributeError, TypeError):
-        return None, error_response(f"{field_name} must be a valid UUID", 400)
+    except (ValueError, TypeError, AttributeError):
+        return None, error(f"{field} must be a valid UUID")
 
 
-def supabase_error(error: APIError):
-    return error_response(getattr(error, "message", str(error)), 500)
+def db_error(exc):
+    message = getattr(exc, "message", str(exc))
+    lowered = message.lower()
+    if "duplicate" in lowered or "unique" in lowered:
+        return error("User is already registered for this event", 409)
+    return error(message, 500)
 
 
-@app.route("/", methods=["GET"])
+def rpc_error(exc):
+    message = getattr(exc, "message", str(exc))
+    if "schema cache" in message.lower() and "function" in message.lower():
+        return error(
+            "Supabase cannot see the registration functions yet. Run "
+            "backend/supabase_atomic_registrations.sql in Supabase SQL Editor, "
+            "then retry after the schema reload.",
+            503,
+        )
+    return message
+
+
+def acting_user():
+    body = request.get_json(silent=True) or {}
+    return request.args.get("user_id") or body.get("user_id") or request.headers.get("X-User-Id")
+
+
+@app.get("/")
 def index():
-    return jsonify({
-        "name": "events-api",
-        "status": "ok",
-        "endpoints": [
-            "GET /api/events",
-            "GET /api/events/<id>",
-            "POST /api/registrations",
-            "GET /api/me/registrations",
-            "GET /api/events/<id>/registrations",
-        ],
-    })
+    return jsonify({"name": "events-api", "status": "ok", "endpoints": [
+        "GET/POST /api/events", "GET/PATCH/DELETE /api/events/<id>",
+        "POST/DELETE /api/registrations", "GET /api/me/registrations",
+        "GET /api/events/<id>/registrations",
+    ]})
 
 
-@app.route("/api/events", methods=["GET"])
+@app.get("/api/events")
 def list_events():
-    """Browse events, optionally filtered by status."""
     try:
         query = supabase.table("events").select("*")
-        if request.args.get("status"):
-            query = query.eq("status", request.args["status"])
-        response = query.execute()
-        return jsonify(response.data)
-    except APIError as error:
-        return supabase_error(error)
+        status = request.args.get("status")
+        if status:
+            query = query.eq("status", status)
+        return jsonify(query.execute().data)
+    except APIError as exc:
+        return db_error(exc)
 
 
-@app.route("/api/events/<event_id>", methods=["GET"])
-def get_event(event_id):
-    event_id, validation_error = valid_uuid(event_id, "event_id")
-    if validation_error:
-        return validation_error
-
+@app.post("/api/events")
+def create_event():
+    payload = request.get_json(silent=True) or {}
+    # Accept event fields as supplied by the database schema; never allow callers
+    # to set the database-generated identifier.
+    payload.pop("id", None)
+    if not payload:
+        return error("Event fields are required")
     try:
-        response = (
-            supabase.table("events")
-            .select("*")
-            .eq("id", event_id)
-            .limit(1)
-            .execute()
-        )
-        if not response.data:
-            return error_response("Event not found", 404)
-        return jsonify(response.data[0])
-    except APIError as error:
-        return supabase_error(error)
+        result = supabase.table("events").insert(payload).execute()
+        return jsonify(result.data[0]), 201
+    except APIError as exc:
+        return db_error(exc)
 
 
-@app.route("/api/registrations", methods=["POST"])
+@app.get("/api/events/registration-counts")
+def registration_counts():
+    """Return current registration totals for every event in one request."""
+    try:
+        counts = {}
+        event_rows = supabase.table("events").select("id").execute().data
+        for event in event_rows:
+            result = (supabase.table("registrations").select("id", count="exact", head=True)
+                      .eq("event_id", event["id"]).execute())
+            counts[event["id"]] = result.count or 0
+        return jsonify(counts)
+    except APIError as exc:
+        return db_error(exc)
+
+
+@app.route("/api/events/<event_id>", methods=["GET", "PATCH", "DELETE"])
+def event_detail(event_id):
+    event_id, invalid = valid_uuid(event_id, "event_id")
+    if invalid:
+        return invalid
+    try:
+        table = supabase.table("events")
+        if request.method == "GET":
+            result = table.select("*").eq("id", event_id).limit(1).execute()
+        elif request.method == "PATCH":
+            payload = request.get_json(silent=True) or {}
+            payload.pop("id", None)
+            if not payload:
+                return error("At least one event field is required")
+            result = table.update(payload).eq("id", event_id).execute()
+        else:
+            # Keep deletion behavior consistent even when the existing schema
+            # does not define ON DELETE CASCADE on registrations.event_id.
+            supabase.table("registrations").delete().eq("event_id", event_id).execute()
+            result = table.delete().eq("id", event_id).execute()
+            return (jsonify({"deleted": True}), 200) if result.data else error("Event not found", 404)
+        if not result.data:
+            return error("Event not found", 404)
+        return jsonify(result.data[0])
+    except APIError as exc:
+        return db_error(exc)
+
+
+@app.post("/api/registrations")
 def create_registration():
-    """Register a user for an event, returning 201 or 409 when unavailable."""
     payload = request.get_json(silent=True) or {}
-    user_id, validation_error = valid_uuid(payload.get("user_id"), "user_id")
-    if validation_error:
-        return validation_error
-    event_id, validation_error = valid_uuid(payload.get("event_id"), "event_id")
-    if validation_error:
-        return validation_error
-
+    user_id, invalid = valid_uuid(payload.get("user_id"), "user_id")
+    if invalid:
+        return invalid
+    event_id, invalid = valid_uuid(payload.get("event_id"), "event_id")
+    if invalid:
+        return invalid
     try:
-        event_response = (
-            supabase.table("events")
-            .select("*")
-            .eq("id", event_id)
-            .limit(1)
-            .execute()
-        )
-        if not event_response.data:
-            return error_response("Event not found", 404)
-
-        existing_response = (
-            supabase.table("registrations")
-            .select("id")
-            .eq("user_id", user_id)
-            .eq("event_id", event_id)
-            .limit(1)
-            .execute()
-        )
-        if existing_response.data:
-            return error_response("User is already registered for this event", 409)
-
-        capacity = event_response.data[0].get("capacity")
-        if capacity is not None:
-            registration_count = (
-                supabase.table("registrations")
-                .select("id")
-                .eq("event_id", event_id)
-                .execute()
-            )
-            if len(registration_count.data) >= int(capacity):
-                return error_response("Event capacity has been reached", 409)
-
-        response = (
-            supabase.table("registrations")
-            .insert({"user_id": user_id, "event_id": event_id})
-            .execute()
-        )
-        return jsonify(response.data[0]), 201
-    except APIError as error:
-        message = getattr(error, "message", str(error))
-        if "duplicate" in message.lower() or "unique" in message.lower():
-            return error_response("User is already registered for this event", 409)
-        return supabase_error(error)
+        result = supabase.rpc("register_for_event", {"p_event_id": event_id, "p_user_id": user_id}).execute()
+        row = result.data
+        return jsonify(row[0] if isinstance(row, list) and row else row), 201
+    except APIError as exc:
+        message = rpc_error(exc)
+        if isinstance(message, tuple):
+            return message
+        code = getattr(exc, "code", "")
+        status = 404 if code == "P0002" else 409 if code in ("P0001", "23505") else 500
+        if "not found" in message.lower():
+            status = 404
+        return error(message, status)
 
 
-def requested_user_id():
+@app.delete("/api/registrations")
+def delete_registration():
     payload = request.get_json(silent=True) or {}
-    return (
-        request.args.get("user_id")
-        or payload.get("user_id")
-        or request.headers.get("X-User-Id")
-    )
+    user_id, invalid = valid_uuid(payload.get("user_id") or request.args.get("user_id"), "user_id")
+    if invalid:
+        return invalid
+    event_id, invalid = valid_uuid(payload.get("event_id") or request.args.get("event_id"), "event_id")
+    if invalid:
+        return invalid
+    try:
+        result = supabase.rpc("deregister_from_event", {"p_event_id": event_id, "p_user_id": user_id}).execute()
+        return jsonify({"deleted": True, "registration": result.data})
+    except APIError as exc:
+        message = rpc_error(exc)
+        if isinstance(message, tuple):
+            return message
+        status = 404 if "not found" in message.lower() else 500
+        return error(message, status)
 
 
-@app.route("/api/me/registrations", methods=["GET"])
+@app.get("/api/me/registrations")
 def current_user_registrations():
-    """List registrations for the caller-supplied user UUID."""
-    user_id, validation_error = valid_uuid(requested_user_id(), "user_id")
-    if validation_error:
-        return validation_error
-
+    user_id, invalid = valid_uuid(acting_user(), "user_id")
+    if invalid:
+        return invalid
     try:
-        response = (
-            supabase.table("registrations")
-            .select("*")
-            .eq("user_id", user_id)
-            .execute()
-        )
-        return jsonify(response.data)
-    except APIError as error:
-        return supabase_error(error)
+        return jsonify(supabase.table("registrations").select("*").eq("user_id", user_id).execute().data)
+    except APIError as exc:
+        return db_error(exc)
 
 
-@app.route("/api/events/<event_id>/registrations", methods=["GET"])
+@app.get("/api/events/<event_id>/registrations")
 def event_registrations(event_id):
-    """List all registrations for an event; this route has no auth gate."""
-    event_id, validation_error = valid_uuid(event_id, "event_id")
-    if validation_error:
-        return validation_error
-
+    event_id, invalid = valid_uuid(event_id, "event_id")
+    if invalid:
+        return invalid
     try:
-        event_response = (
-            supabase.table("events")
-            .select("id")
-            .eq("id", event_id)
-            .limit(1)
-            .execute()
-        )
-        if not event_response.data:
-            return error_response("Event not found", 404)
-
-        response = (
-            supabase.table("registrations")
-            .select("*")
-            .eq("event_id", event_id)
-            .execute()
-        )
-        return jsonify(response.data)
-    except APIError as error:
-        return supabase_error(error)
+        exists = supabase.table("events").select("id").eq("id", event_id).limit(1).execute()
+        if not exists.data:
+            return error("Event not found", 404)
+        return jsonify(supabase.table("registrations").select("*").eq("event_id", event_id).execute().data)
+    except APIError as exc:
+        return db_error(exc)
 
 
 if __name__ == "__main__":
-    app.run(
-        host="0.0.0.0",
-        port=int(os.environ.get("PORT", "5000")),
-        debug=os.environ.get("FLASK_DEBUG", "false").lower() == "true",
-    )
+    app.run(host="0.0.0.0", port=int(os.environ.get("PORT", "5000")), debug=os.environ.get("FLASK_DEBUG", "false").lower() == "true")
